@@ -1,122 +1,88 @@
-
-name: Build SOCIAL UPLOAD PRO APK
-
+name: Build SOCIAL UPLOAD PRO v3 (safe update)
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Extract Android Project
+      - uses: actions/checkout@v4
+      - name: Locate v3 source
         shell: bash
         run: |
-          if [ -f social-upload-pro.zip ]; then
-            unzip -o social-upload-pro.zip
-          fi
-
-          if [ -f settings.gradle.kts ]; then
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          if [ -f social-upload-pro-v3.zip ]; then
+            mkdir -p v3-src
+            unzip -oq social-upload-pro-v3.zip -d v3-src
+            PROJECT_DIR=v3-src/social-upload-pro
+          elif [ -f app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]; then
+            PROJECT_DIR=.
+          elif [ -f social-upload-pro/app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]; then
+            PROJECT_DIR=social-upload-pro
           else
-            PROJECT_FILE=$(find . -name settings.gradle.kts -not -path '*/.gradle/*' -print -quit)
-
-            if [ -z "$PROJECT_FILE" ]; then
-              echo "Android project not found"
-              exit 1
-            fi
-
-            echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+            echo '::error::Upload social-upload-pro-v3.zip to the repository root.'; exit 1
           fi
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+          test -f "$PROJECT_DIR/app/src/main/java/com/socialupload/pro/PublishingSchedule.kt"
+          test -f "$PROJECT_DIR/app/src/main/java/com/socialupload/pro/FacebookPostWorker.kt"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
+      - name: Require the original v1 signing key
+        env:
+          KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+          EXPECTED: 'B2:B5:F8:B4:4E:F0:2E:70:2A:DA:A9:04:A0:D9:6E:01:74:0B:D4:41'
+        shell: bash
+        run: |
+          if [ -z "$KEY" ]; then
+            echo '::error::Original DEBUG_KEYSTORE_B64 secret missing. Do not uninstall the installed app. Recover the original keystore first.'
+            exit 1
+          fi
+          mkdir -p "$HOME/.android"
+          umask 077
+          printf '%s' "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
+          actual=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | awk '/SHA1:/{print $2; exit}')
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo '::error::Signing fingerprint does not match the existing app certificate. Do not uninstall the installed app or install this APK.'
+            exit 1
+          fi
+          echo 'Original signing certificate fingerprint matched.'
       - name: Configure Android SDK
         shell: bash
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          if [ ! -d "$SDK/platforms/android-35" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            MGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$MGR" ]; then MGR=$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1); fi
+            "$MGR" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
           fi
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "SDK Manager not found"
-            exit 1
-          fi
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
           printf 'sdk.dir=%s\n' "$SDK" > "$PROJECT_DIR/local.properties"
-
-      - name: Setup Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Restore Debug Signing Key
-        env:
-          KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
-        run: |
-          mkdir -p "$HOME/.android"
-          if [ -n "$KEY" ]; then
-            printf '%s' "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
-          fi
-
-      - name: Build and Test Android APK
+      - name: Test and build APK
         shell: bash
         run: |
           set -o pipefail
           cd "$PROJECT_DIR"
-
-          gradle --no-daemon \
-            :app:testDebugUnitTest \
-            :app:assembleDebug \
-            :app:signingReport \
-            --stacktrace 2>&1 | tee build-report.txt
-
-      - name: Prepare Output
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:signingReport --stacktrace 2>&1 | tee build-report.txt
+      - name: Verify built APK signer
+        shell: bash
         run: |
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" > "$PROJECT_DIR/apk-cert.txt"
+          grep -qi 'b2b5f8b44ef02e702adaa904a0d96e01740bd441' "$PROJECT_DIR/apk-cert.txt"
           mkdir -p output
-          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" \
-            output/SOCIAL-UPLOAD-PRO-v1.0.0.apk
-
-          cp "$PROJECT_DIR/build-report.txt" output/
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+          cp "$APK" output/SOCIAL-UPLOAD-PRO-v3.apk
+          cp "$PROJECT_DIR/build-report.txt" "$PROJECT_DIR/apk-cert.txt" output/
+      - uses: actions/upload-artifact@v4
         with:
-          name: SOCIAL-UPLOAD-PRO-v1.0.0
+          name: SOCIAL-UPLOAD-PRO-v3-safe-update
           path: output/
-          retention-days: 30
           if-no-files-found: error
-
-      - name: Upload Failure Report
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Build-Error-Report
-          path: ${{ env.PROJECT_DIR }}/build-report.txt
-          if-no-files-found: ignore
-          
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$HOME/.android/debug.keystore"
