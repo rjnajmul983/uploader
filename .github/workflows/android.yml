@@ -11,27 +11,31 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Extract Project If Needed
+      - name: Extract Android Project
         shell: bash
         run: |
           if [ -f social-upload-pro.zip ]; then
             unzip -o social-upload-pro.zip
           fi
 
-          if [ -f social-upload-pro/settings.gradle.kts ]; then
-            echo "PROJECT_DIR=social-upload-pro" >> "$GITHUB_ENV"
-          elif [ -f settings.gradle.kts ]; then
+          if [ -f settings.gradle.kts ]; then
             echo "PROJECT_DIR=." >> "$GITHUB_ENV"
           else
-            echo "Android project not found!"
-            exit 1
+            PROJECT_FILE=$(find . -name settings.gradle.kts -not -path '*/.gradle/*' -print -quit)
+
+            if [ -z "$PROJECT_FILE" ]; then
+              echo "Android project not found"
+              exit 1
+            fi
+
+            echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
           fi
 
       - name: Setup Java 17
@@ -40,49 +44,79 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK Packages
+      - name: Configure Android SDK
+        shell: bash
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          fi
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "SDK Manager not found"
+            exit 1
+          fi
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          printf 'sdk.dir=%s\n' "$SDK" > "$PROJECT_DIR/local.properties"
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Restore Signing Key
+      - name: Restore Debug Signing Key
         env:
           KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
           mkdir -p "$HOME/.android"
           if [ -n "$KEY" ]; then
-            echo "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
+            printf '%s' "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
           fi
 
-      - name: Build and Test APK
+      - name: Build and Test Android APK
         shell: bash
         run: |
           set -o pipefail
           cd "$PROJECT_DIR"
+
           gradle --no-daemon \
             :app:testDebugUnitTest \
             :app:assembleDebug \
             :app:signingReport \
-            --stacktrace | tee build-report.txt
+            --stacktrace 2>&1 | tee build-report.txt
 
-      - name: Prepare APK
+      - name: Prepare Output
         run: |
           mkdir -p output
-          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" output/SOCIAL-UPLOAD-PRO-v1.0.0.apk
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" \
+            output/SOCIAL-UPLOAD-PRO-v1.0.0.apk
+
           cp "$PROJECT_DIR/build-report.txt" output/
 
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: SOCIAL-UPLOAD-PRO-v1.0.0
           path: output/
-          if-no-files-found: error
           retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Failure Report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-Error-Report
+          path: ${{ env.PROJECT_DIR }}/build-report.txt
+          if-no-files-found: ignore
           
