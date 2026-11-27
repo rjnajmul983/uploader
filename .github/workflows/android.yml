@@ -1,88 +1,227 @@
-name: Build SOCIAL UPLOAD PRO v3 (safe update)
+name: Build SOCIAL UPLOAD PRO v3 (fresh signing)
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Locate v3 source
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and validate v3 source
         shell: bash
         run: |
-          if [ -f social-upload-pro-v3.zip ]; then
-            mkdir -p v3-src
-            unzip -oq social-upload-pro-v3.zip -d v3-src
-            PROJECT_DIR=v3-src/social-upload-pro
-          elif [ -f app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]; then
-            PROJECT_DIR=.
-          elif [ -f social-upload-pro/app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]; then
-            PROJECT_DIR=social-upload-pro
+          set -euo pipefail
+
+          if [[ -f social-upload-pro-v3.zip ]]; then
+            mkdir -p "$GITHUB_WORKSPACE/v3-src"
+            python3 - <<'PY'
+          import pathlib, stat, zipfile
+          archive = pathlib.Path("social-upload-pro-v3.zip")
+          root = pathlib.Path("v3-src").resolve()
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  target = (root / item.filename).resolve()
+                  if target != root and root not in target.parents:
+                      raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+                  if stat.S_ISLNK(item.external_attr >> 16):
+                      raise SystemExit(f"ZIP symlink is not allowed: {item.filename}")
+              z.extractall(root)
+          PY
+            PROJECT_DIR="$GITHUB_WORKSPACE/v3-src/social-upload-pro"
+          elif [[ -f app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          elif [[ -f social-upload-pro/app/src/main/java/com/socialupload/pro/FacebookPostApi.kt ]]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE/social-upload-pro"
           else
-            echo '::error::Upload social-upload-pro-v3.zip to the repository root.'; exit 1
+            echo "::error::Upload social-upload-pro-v3.zip to the repository root."
+            exit 1
           fi
+
+          test -f "$PROJECT_DIR/settings.gradle.kts"
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
           test -f "$PROJECT_DIR/app/src/main/java/com/socialupload/pro/PublishingSchedule.kt"
           test -f "$PROJECT_DIR/app/src/main/java/com/socialupload/pro/FacebookPostWorker.kt"
+          grep -q 'applicationId = "com.socialupload.pro"' "$PROJECT_DIR/app/build.gradle.kts"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-      - uses: actions/setup-java@v4
+          echo "V3 source validated: $PROJECT_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Require the original v1 signing key
-        env:
-          KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
-          EXPECTED: 'B2:B5:F8:B4:4E:F0:2E:70:2A:DA:A9:04:A0:D9:6E:01:74:0B:D4:41'
+
+      - name: Configure Android SDK 35
         shell: bash
         run: |
-          if [ -z "$KEY" ]; then
-            echo '::error::Original DEBUG_KEYSTORE_B64 secret missing. Do not uninstall the installed app. Recover the original keystore first.'
-            exit 1
-          fi
-          mkdir -p "$HOME/.android"
-          umask 077
-          printf '%s' "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
-          actual=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | awk '/SHA1:/{print $2; exit}')
-          if [ "$actual" != "$EXPECTED" ]; then
-            echo '::error::Signing fingerprint does not match the existing app certificate. Do not uninstall the installed app or install this APK.'
-            exit 1
-          fi
-          echo 'Original signing certificate fingerprint matched.'
-      - name: Configure Android SDK
-        shell: bash
-        run: |
+          set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -d "$SDK/platforms/android-35" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
-            MGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
-            if [ ! -x "$MGR" ]; then MGR=$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1); fi
-            "$MGR" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::Android SDK manager was not found on the runner."
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
           printf 'sdk.dir=%s\n' "$SDK" > "$PROJECT_DIR/local.properties"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle 8.9 (required by AGP 8.7.3)
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Test and build APK
+
+      # First run: create a fresh Android debug key and upload a private backup artifact.
+      # Later runs: restore exactly the same key from the DEBUG_KEYSTORE_B64 repository secret.
+      - name: Restore or create persistent signing key
+        id: signing
+        shell: bash
+        env:
+          KEY_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          chmod 700 "$HOME/.android"
+          umask 077
+
+          if [[ -n "${KEY_B64:-}" ]]; then
+            if ! printf '%s' "$KEY_B64" | base64 --decode > "$HOME/.android/debug.keystore"; then
+              echo "::error::DEBUG_KEYSTORE_B64 is not valid Base64. Replace it with the exact Base64 contents of the saved keystore."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "::error::The saved keystore is invalid or does not use the standard Android debug alias/password. Do not install this build."
+              exit 1
+            fi
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+            echo "Restored the saved signing key from GitHub Secrets."
+          else
+            keytool -genkeypair -noprompt -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+
+            mkdir -p "$GITHUB_WORKSPACE/key-backup"
+            cp "$HOME/.android/debug.keystore" "$GITHUB_WORKSPACE/key-backup/social-upload-pro-debug.keystore"
+            cat > "$GITHUB_WORKSPACE/key-backup/READ-ME-KEEP-PRIVATE.txt" <<'EOF'
+          SOCIAL UPLOAD PRO v3 - PRIVATE SIGNING KEY BACKUP
+
+          This key signed the first fresh-signing v3 APK.
+          Do not delete it, share it, or commit it to the repository.
+
+          Before running this workflow again:
+          1. Download this key-backup artifact.
+          2. In Termux, go to the downloaded file's folder.
+          3. Run: base64 social-upload-pro-debug.keystore | tr -d '\n'
+          4. Copy the complete output into GitHub repository secret:
+             DEBUG_KEYSTORE_B64
+          5. Keep a second offline backup of the original .keystore file.
+
+          The standard Android debug keystore password and alias used here are:
+          store password: android
+          key alias: androiddebugkey
+          key password: android
+          EOF
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+            echo "A new signing key was generated. Save the KEY-BACKUP artifact and add DEBUG_KEYSTORE_B64 before any future build."
+          fi
+
+          keytool -list -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey > "$RUNNER_TEMP/keystore-info.txt"
+          KEY_SHA1="$(awk '/SHA1:/{print $2; exit}' "$RUNNER_TEMP/keystore-info.txt")"
+          if [[ -z "$KEY_SHA1" ]]; then
+            echo "::error::Could not read the signing certificate SHA-1."
+            exit 1
+          fi
+          echo "KEY_SHA1=$KEY_SHA1" >> "$GITHUB_ENV"
+          echo "New/current signing certificate SHA-1: $KEY_SHA1"
+
+      - name: Run unit tests and build v3 APK
         shell: bash
         run: |
-          set -o pipefail
-          cd "$PROJECT_DIR"
-          gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:signingReport --stacktrace 2>&1 | tee build-report.txt
-      - name: Verify built APK signer
+          set -euo pipefail
+          gradle --no-daemon --stacktrace -p "$PROJECT_DIR" \
+            clean \
+            :app:testDebugUnitTest \
+            :app:assembleDebug \
+            :app:signingReport 2>&1 | tee "$GITHUB_WORKSPACE/build-report.txt"
+
+      - name: Verify APK signature and prepare output
         shell: bash
         run: |
+          set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" > "$PROJECT_DIR/apk-cert.txt"
-          grep -qi 'b2b5f8b44ef02e702adaa904a0d96e01740bd441' "$PROJECT_DIR/apk-cert.txt"
-          mkdir -p output
-          cp "$APK" output/SOCIAL-UPLOAD-PRO-v3.apk
-          cp "$PROJECT_DIR/build-report.txt" "$PROJECT_DIR/apk-cert.txt" output/
-      - uses: actions/upload-artifact@v4
+          test -s "$APK"
+
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          if [[ ! -x "$APKSIGNER" ]]; then
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "::error::apksigner was not found."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" > "$GITHUB_WORKSPACE/output/apk-cert.txt" 2>&1
+          APK_SHA1="$(sed -n 's/.*SHA-1 digest: //p' "$GITHUB_WORKSPACE/output/apk-cert.txt" | head -n 1 | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          EXPECTED_SHA1="$(printf '%s' "$KEY_SHA1" | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+
+          if [[ -z "$APK_SHA1" || "$APK_SHA1" != "$EXPECTED_SHA1" ]]; then
+            echo "::error::APK signing certificate does not match the persistent keystore. Do not install this APK."
+            cat "$GITHUB_WORKSPACE/output/apk-cert.txt"
+            exit 1
+          fi
+
+          cp "$APK" "$GITHUB_WORKSPACE/output/SOCIAL-UPLOAD-PRO-v3.apk"
+          cp "$GITHUB_WORKSPACE/build-report.txt" "$GITHUB_WORKSPACE/output/"
+          printf 'Signing SHA-1: %s\nApplication ID: com.socialupload.pro\nVersion: 3.0.0-alpha (versionCode 3)\n' "$KEY_SHA1" > "$GITHUB_WORKSPACE/output/signing-fingerprint.txt"
+          echo "APK signature verified against the persistent signing key."
+
+      - name: Upload v3 APK and build reports
+        uses: actions/upload-artifact@v4
         with:
-          name: SOCIAL-UPLOAD-PRO-v3-safe-update
+          name: SOCIAL-UPLOAD-PRO-v3-APK
           path: output/
+          retention-days: 30
           if-no-files-found: error
-      - name: Remove temporary signing key
+
+      - name: Upload first-run private signing-key backup
+        if: always() && steps.signing.outputs.bootstrap == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SOCIAL-UPLOAD-PRO-v3-KEY-BACKUP-PRIVATE
+          path: key-backup/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Remove temporary signing key from runner
         if: always()
-        run: rm -f "$HOME/.android/debug.keystore"
+        shell: bash
+        run: |
+          rm -f "$HOME/.android/debug.keystore"
+          rm -rf "$GITHUB_WORKSPACE/key-backup"
